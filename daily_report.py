@@ -61,30 +61,56 @@ def parse_page(text):
         if i + 1 >= len(lines) or lines[i + 1] != "Round-trip":
             continue
         price = int(ln[4:].replace(",", ""))
-        back = lines[max(0, i - 12):i]
-        times = re.findall(r"\d{2}:\d{2}", " ".join(back))
+        back = lines[max(0, i - 14):i]
 
-        airline = None
-        ti = next((j for j, x in enumerate(back) if re.fullmatch(r"\d{2}:\d{2}", x)), None)
-        if ti is not None and ti >= 1:
-            cand = back[ti - 1]
-            if re.search(r"[A-Za-z]", cand) and len(cand) <= 48 and cand not in STOP_WORDS:
-                airline = cand
+        # 用「总时长」(如 "17h 5m") 作锚点，往前拿航司/起飞时间，往后拿中转与到达时间
+        dur_idx = None
+        for j in range(len(back) - 1, -1, -1):
+            x = back[j]
+            if re.match(r"^\d+h", x) and " in " not in x:
+                dur_idx = j
+                break
+
+        airline = dep_time = arr_time = dur = layover = None
+        if dur_idx is not None:
+            dur = back[dur_idx]
+            if dur_idx >= 2 and re.fullmatch(r"\d{2}:\d{2}", back[dur_idx - 2]):
+                dep_time = back[dur_idx - 2]
+            seg = back[dur_idx + 1: dur_idx + 5]
+            lay_raw = next((x for x in seg if re.match(r"^\d+h", x) and " in " in x), None)
+            if lay_raw:
+                layover = "转机 " + lay_raw
+            elif any(x == "Nonstop" for x in seg):
+                layover = "直飞"
+            arr_time = next((x for x in seg if re.fullmatch(r"\d{2}:\d{2}", x)), None)
+            if dur_idx >= 3:
+                cand = back[dur_idx - 3]
+                if re.search(r"[a-z]", cand) and cand not in STOP_WORDS:
+                    airline = cand
+
         if airline is None:
-            for x in back:
+            for x in reversed(back):
                 if (
-                    re.search(r"[A-Za-z]", x)
+                    re.search(r"[a-z]", x)
                     and len(x) <= 48
                     and x not in STOP_WORDS
-                    and not re.fullmatch(r"\d{2}:\d{2}", x)
+                    and not re.match(r"^\d+h", x)
                 ):
                     airline = x
+                    break
 
-        key = (airline, tuple(times[-4:]))
+        key = (airline, dep_time, dur)
         if key in seen:
             continue
         seen.add(key)
-        offers.append({"price": price, "airline": airline, "times": times[-4:]})
+        offers.append({
+            "price": price,
+            "airline": airline,
+            "dep": dep_time,
+            "arr": arr_time,
+            "dur": dur,
+            "lay": layover,
+        })
     return cheapest, offers
 
 
@@ -95,7 +121,17 @@ def agg_by_airline(offers):
         a = o["airline"] or "未识别"
         if a not in best or o["price"] < best[a]["price"]:
             best[a] = o
-    rows = [{"airline": k, **v} for k, v in best.items()]
+    rows = [
+        {
+            "airline": k,
+            "price": v["price"],
+            "dep": v.get("dep"),
+            "arr": v.get("arr"),
+            "dur": v.get("dur"),
+            "lay": v.get("lay"),
+        }
+        for k, v in best.items()
+    ]
     rows.sort(key=lambda r: r["price"])
     return rows
 
@@ -154,26 +190,32 @@ def build_html(results):
 
     table1 = ""
     for r in sorted(results, key=lambda x: (x["cheapest"] is None, x["cheapest"] or 0)):
-        air = r["airlines"][0]["airline"] if r["airlines"] else "—"
+        best = r["airlines"][0] if r["airlines"] else {}
+        air = best.get("airline") or "—"
+        dur = best.get("dur") or "—"
         note = r["error"] or ""
         table1 += (
             f"<tr><td>{r['dep']}</td><td>{r['ret']}</td><td>{r['label']}</td>"
             f"<td style='text-align:right;font-weight:700'>{fmt_cny(r['cheapest'])}</td>"
-            f"<td>{air}</td><td style='color:#999;font-size:12px'>{note}</td></tr>"
+            f"<td>{dur}</td><td>{air}</td>"
+            f"<td style='color:#999;font-size:12px'>{note}</td></tr>"
         )
 
     table2 = ""
     if base and base["airlines"]:
         for a in base["airlines"]:
-            times = a.get("times") or []
-            seq = " → ".join(times[:2]) if times else ""
+            seq = ""
+            if a.get("dep") or a.get("arr"):
+                seq = f"{a.get('dep') or '—'} → {a.get('arr') or '—'}"
             table2 += (
                 f"<tr><td>{a['airline']}</td>"
                 f"<td style='text-align:right;font-weight:700'>{fmt_cny(a['price'])}</td>"
+                f"<td>{a.get('dur') or '—'}</td>"
+                f"<td style='font-size:12px'>{a.get('lay') or '—'}</td>"
                 f"<td style='font-size:12px'>{seq}</td></tr>"
             )
     else:
-        table2 = "<tr><td colspan='3'>本次未抓到航司明细</td></tr>"
+        table2 = "<tr><td colspan='5'>本次未抓到航司明细</td></tr>"
 
     head = (
         "成都 ⇄ 巴黎戴高乐 往返 · 每日比价日报<br>"
@@ -194,13 +236,13 @@ def build_html(results):
 <h3 style="font-size:15px;margin:22px 0 8px">一、各套日期最低价</h3>
 <table cellspacing="0" cellpadding="8" style="width:100%;border-collapse:collapse;font-size:13px;border:1px solid #e5e5e5">
 <thead><tr style="background:#f6f6f6;text-align:left">
-<th>出发</th><th>返程</th><th>行程</th><th style="text-align:right">最低价(元)</th><th>航司</th><th>备注</th>
+<th>出发</th><th>返程</th><th>行程</th><th style="text-align:right">最低价(元)</th><th>总时长</th><th>航司</th><th>备注</th>
 </tr></thead><tbody>{table1}</tbody></table>
 
 <h3 style="font-size:15px;margin:22px 0 8px">二、基准行程 {BASE_PAIR[0]} → {BASE_PAIR[1]} 各航司横向对比</h3>
 <table cellspacing="0" cellpadding="8" style="width:100%;border-collapse:collapse;font-size:13px;border:1px solid #e5e5e5">
 <thead><tr style="background:#f6f6f6;text-align:left">
-<th>航司</th><th style="text-align:right">最低价(元)</th><th>起降时间</th>
+<th>航司</th><th style="text-align:right">最低价(元)</th><th>总时长</th><th>中转</th><th>去程起降</th>
 </tr></thead><tbody>{table2}</tbody></table>
 
 <p style="font-size:12px;color:#888;margin-top:20px;line-height:1.7">
@@ -272,6 +314,11 @@ async def main():
 
     ok = [r for r in results if isinstance(r["cheapest"], int)]
     print(f"抓取完成：{len(ok)}/{len(results)} 组成功", flush=True)
+
+    base_dbg = next((r for r in results if (r["dep"], r["ret"]) == BASE_PAIR), None)
+    if base_dbg:
+        print("BASE 明细：", [(a["airline"], a["price"], a["dur"], a["lay"])
+                              for a in base_dbg["airlines"]], flush=True)
 
     html = build_html(results)
     today = datetime.date.today().strftime("%Y-%m-%d")

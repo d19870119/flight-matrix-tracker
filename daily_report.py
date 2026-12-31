@@ -1,10 +1,11 @@
 """每日机票比价日报
-成都(CTU/TFU) -> 巴黎戴高乐(CDG) 往返，7-8 月内出发、7-10 天行程。
+成都(CTU/TFU) -> 巴黎戴高乐(CDG) 往返，2027 年 8 月 7 日前后出发、7-10 天行程。
 用 Playwright 打开 Trip.com 往返搜索页，抓取各航司最低价，组成对比表后发邮件。
 """
 
 import asyncio
 import datetime
+import json
 import os
 import re
 import smtplib
@@ -17,16 +18,22 @@ from playwright.async_api import async_playwright
 
 ORIGIN, DEST = "ctu", "cdg"
 
-# (出发日, 返程日, 标签)
+# (出发日, 返程日, 标签) —— 8 月 7 日前后出发，往返 7/8/9/10 天对比
 PAIRS = [
-    ("2027-07-01", "2027-07-08", "7天 基准"),
-    ("2027-07-01", "2027-07-10", "9天"),
-    ("2027-07-03", "2027-07-12", "9天"),
-    ("2027-07-17", "2027-07-26", "9天"),
-    ("2027-08-07", "2027-08-16", "9天"),
-    ("2027-08-21", "2027-08-30", "9天"),
+    ("2027-08-07", "2027-08-13", "7天"),
+    ("2027-08-07", "2027-08-14", "8天"),
+    ("2027-08-07", "2027-08-15", "9天"),
+    ("2027-08-07", "2027-08-16", "10天 基准"),
+    ("2027-08-06", "2027-08-14", "8天（早一天走）"),
+    ("2027-08-06", "2027-08-15", "9天（早一天走）"),
+    ("2027-08-08", "2027-08-15", "8天（晚一天走）"),
+    ("2027-08-08", "2027-08-16", "9天（晚一天走）"),
 ]
-BASE_PAIR = ("2027-07-01", "2027-07-08")
+BASE_PAIR = ("2027-08-07", "2027-08-16")
+
+# 只跑某一天出发的组合，用于分批抓取（例如 DEP_FILTER=2027-08-07）
+if os.environ.get("DEP_FILTER"):
+    PAIRS = [p for p in PAIRS if p[0] == os.environ["DEP_FILTER"]]
 
 URL = (
     "https://www.trip.com/flights/showfarefirst?dcity={o}&acity={d}"
@@ -136,7 +143,26 @@ def agg_by_airline(offers):
     return rows
 
 
+CACHE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cache_results.json")
+
+
+def load_cache():
+    if not os.path.exists(CACHE):
+        return {}
+    try:
+        with open(CACHE, encoding="utf-8") as fh:
+            return {(d["dep"], d["ret"]): d for d in json.load(fh)}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def save_cache(cache):
+    with open(CACHE, "w", encoding="utf-8") as fh:
+        json.dump(list(cache.values()), fh, ensure_ascii=False, indent=1)
+
+
 async def scrape_all(browser):
+    cache = load_cache()
     results = []
     ctx = await browser.new_context(
         locale="zh-CN",
@@ -146,6 +172,16 @@ async def scrape_all(browser):
     )
     page = await ctx.new_page()
     for dep, ret, label in PAIRS:
+        hit = cache.get((dep, ret))
+        if (
+            hit
+            and isinstance(hit.get("cheapest"), int)
+            and os.environ.get("FORCE_REFRESH") != "1"
+        ):
+            hit["label"] = label
+            results.append(hit)
+            print(f"[{dep}->{ret}] 用缓存 {hit['cheapest']}", flush=True)
+            continue
         url = URL.format(o=ORIGIN, d=DEST, dep=dep, ret=ret)
         info = {"dep": dep, "ret": ret, "label": label,
                 "cheapest": None, "airlines": [], "error": None}
@@ -173,6 +209,9 @@ async def scrape_all(browser):
             info["error"] = f"{type(exc).__name__}: {exc}"
             print(f"[{dep}->{ret}] FAIL {info['error']}", flush=True)
         results.append(info)
+        if isinstance(info.get("cheapest"), int):
+            cache[(dep, ret)] = info
+            save_cache(cache)
     await ctx.close()
     return results
 
@@ -220,7 +259,7 @@ def build_html(results):
     head = (
         "成都 ⇄ 巴黎戴高乐 往返 · 每日比价日报<br>"
         f"<span style='font-weight:400;font-size:13px'>生成时间：{today}（北京时间）｜"
-        "行程口径：2027 年 7–8 月内出发，往返 7–10 天，含转机</span>"
+        "行程口径：2027 年 8 月 7 日前后出发，往返 7–10 天，含转机</span>"
     )
     if overall:
         head += (
@@ -301,12 +340,24 @@ def send_mail(subject, html):
     raise RuntimeError(f"邮件全部发送失败: {last}")
 
 
+async def launch_browser(pw):
+    """优先用系统已装的 Chrome / Edge，避免下载 Playwright 自带浏览器。"""
+    args = ["--no-sandbox", "--disable-dev-shm-usage", "--lang=zh-CN"]
+    last = None
+    for kwargs in ({"channel": "chrome"}, {"channel": "msedge"}, {}):
+        try:
+            b = await pw.chromium.launch(headless=True, args=args, **kwargs)
+            print(f"browser launched with {kwargs or 'bundled chromium'}", flush=True)
+            return b
+        except Exception as exc:  # noqa: BLE001
+            last = exc
+            print(f"launch {kwargs or 'bundled'} failed: {type(exc).__name__}", flush=True)
+    raise RuntimeError(f"无法启动浏览器: {last}")
+
+
 async def main():
     async with async_playwright() as pw:
-        browser = await pw.chromium.launch(
-            headless=True,
-            args=["--no-sandbox", "--disable-dev-shm-usage", "--lang=zh-CN"],
-        )
+        browser = await launch_browser(pw)
         try:
             results = await scrape_all(browser)
         finally:
@@ -322,12 +373,21 @@ async def main():
 
     html = build_html(results)
     today = datetime.date.today().strftime("%Y-%m-%d")
+    out = os.path.join(os.path.dirname(os.path.abspath(__file__)), f"机票日报_{today}.html")
+    with open(out, "w", encoding="utf-8") as fh:
+        fh.write(html)
+    print(f"报告已写入 {out}", flush=True)
+
     if ok:
         best = min(ok, key=lambda r: r["cheapest"])
         subject = (f"【机票日报 {today}】成都-巴黎 最低 ¥{best['cheapest']:,}"
                    f"（{best['dep']} 出发）")
     else:
         subject = f"【机票日报 {today}】本次抓取全失败，请查看日志"
+
+    if os.environ.get("SKIP_MAIL") == "1":
+        print("SKIP_MAIL=1，跳过发信", flush=True)
+        return 0 if ok else 1
 
     send_mail(subject, html)
 

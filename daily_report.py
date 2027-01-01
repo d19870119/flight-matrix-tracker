@@ -7,8 +7,10 @@ import asyncio
 import datetime
 import json
 import os
+import random
 import re
 import smtplib
+import time
 import ssl
 import sys
 import traceback
@@ -34,6 +36,12 @@ NEIGHBOR_PAIRS = [
 ]
 PAIRS = CORE_PAIRS + NEIGHBOR_PAIRS if os.environ.get("EXTEND_DAYS") == "1" else CORE_PAIRS
 BASE_PAIR = ("2027-08-07", "2027-08-16")
+
+# 反风控参数：每组最多尝试次数、组间隔、退避基数、整轮时间预算（秒）
+ATTEMPTS = int(os.environ.get("ATTEMPTS", "3"))
+GAP_SECONDS = float(os.environ.get("GAP_SECONDS", "25"))
+BACKOFF_BASE = float(os.environ.get("BACKOFF_BASE", "45"))
+DEADLINE_SECONDS = float(os.environ.get("DEADLINE_SECONDS", "1320"))
 
 # 只跑某一天出发的组合，用于分批抓取（例如 DEP_FILTER=2027-08-07）
 if os.environ.get("DEP_FILTER"):
@@ -168,6 +176,7 @@ def save_cache(cache):
 async def scrape_all(browser):
     cache = load_cache()
     results = []
+    start = time.monotonic()
     ctx = await browser.new_context(
         locale="zh-CN",
         timezone_id="Asia/Shanghai",
@@ -175,7 +184,16 @@ async def scrape_all(browser):
         viewport={"width": 1400, "height": 1000},
     )
     page = await ctx.new_page()
-    for dep, ret, label in PAIRS:
+    # 先访问首页，拿到正常 cookie，再进搜索页，降低被 WAF 直接拦的概率
+    try:
+        await page.goto("https://www.trip.com/flights", wait_until="domcontentloaded",
+                        timeout=60000)
+        await page.wait_for_timeout(4000)
+        print("warmup ok", flush=True)
+    except Exception as exc:  # noqa: BLE001
+        print(f"warmup failed: {type(exc).__name__}", flush=True)
+
+    for idx, (dep, ret, label) in enumerate(PAIRS):
         hit = cache.get((dep, ret))
         if (
             hit
@@ -186,36 +204,70 @@ async def scrape_all(browser):
             results.append(hit)
             print(f"[{dep}->{ret}] 用缓存 {hit['cheapest']}", flush=True)
             continue
+        if time.monotonic() - start > DEADLINE_SECONDS:
+            info = {"dep": dep, "ret": ret, "label": label, "cheapest": None,
+                    "airlines": [], "error": "本次运行时间已到上限，跳过"}
+            results.append(info)
+            print(f"[{dep}->{ret}] 跳过（超出时间预算）", flush=True)
+            continue
+
         url = URL.format(o=ORIGIN, d=DEST, dep=dep, ret=ret)
         info = {"dep": dep, "ret": ret, "label": label,
                 "cheapest": None, "airlines": [], "error": None}
-        try:
-            await page.goto(url, wait_until="domcontentloaded", timeout=90000)
-            await page.wait_for_timeout(11000)
-            text = await page.inner_text("body")
-            cheapest, offers = parse_page(text)
-
-            if cheapest is None:
-                await page.wait_for_timeout(7000)
-                await page.mouse.wheel(0, 1500)
-                await page.wait_for_timeout(3000)
+        attempt = 0
+        last_text, last_title = "", ""
+        while attempt < ATTEMPTS and info["cheapest"] is None:
+            attempt += 1
+            try:
+                await page.goto(url, wait_until="domcontentloaded", timeout=90000)
+                await page.wait_for_timeout(12000)
                 text = await page.inner_text("body")
                 cheapest, offers = parse_page(text)
+                last_text = text
+                last_title = await page.title()
 
-            if cheapest is None:
-                title = await page.title()
-                info["error"] = f"未解析到价格 title={title!r} head={text[:160]!r}"
-            info["cheapest"] = cheapest
-            info["airlines"] = agg_by_airline(offers)
-            print(f"[{dep}->{ret}] cheapest={cheapest} airlines={len(info['airlines'])}",
-                  flush=True)
-        except Exception as exc:  # noqa: BLE001
-            info["error"] = f"{type(exc).__name__}: {exc}"
-            print(f"[{dep}->{ret}] FAIL {info['error']}", flush=True)
+                if cheapest is None:
+                    await page.wait_for_timeout(6000)
+                    await page.mouse.wheel(0, 1500)
+                    await page.wait_for_timeout(3000)
+                    text = await page.inner_text("body")
+                    cheapest, offers = parse_page(text)
+                    last_text = text
+
+                if cheapest is not None:
+                    info["cheapest"] = cheapest
+                    info["airlines"] = agg_by_airline(offers)
+                    print(f"[{dep}->{ret}] cheapest={cheapest} "
+                          f"airlines={len(info['airlines'])} 第{attempt}次", flush=True)
+                    break
+
+                blocked = "whaleguard" in last_text.lower()
+                print(f"[{dep}->{ret}] 第{attempt}次未取到价格 风控={blocked}", flush=True)
+                if attempt < ATTEMPTS:
+                    wait = BACKOFF_BASE * attempt + random.uniform(5, 15)
+                    print(f"[{dep}->{ret}] 退避 {wait:.0f}s 后重试", flush=True)
+                    await page.wait_for_timeout(wait * 1000)
+                    try:
+                        await page.goto("https://www.trip.com/flights",
+                                        wait_until="domcontentloaded", timeout=60000)
+                        await page.wait_for_timeout(4000)
+                    except Exception:  # noqa: BLE001
+                        pass
+            except Exception as exc:  # noqa: BLE001
+                info["error"] = f"{type(exc).__name__}: {exc}"
+                print(f"[{dep}->{ret}] 第{attempt}次 FAIL {info['error']}", flush=True)
+                if attempt < ATTEMPTS:
+                    await page.wait_for_timeout(BACKOFF_BASE * attempt * 1000)
+
+        if info["cheapest"] is None and not info["error"]:
+            info["error"] = f"未解析到价格 title={last_title!r} head={last_text[:160]!r}"
         results.append(info)
         if isinstance(info.get("cheapest"), int):
             cache[(dep, ret)] = info
             save_cache(cache)
+        if idx < len(PAIRS) - 1:
+            print(f"组间隔 {GAP_SECONDS:.0f}s", flush=True)
+            await page.wait_for_timeout(GAP_SECONDS * 1000)
     await ctx.close()
     return results
 
